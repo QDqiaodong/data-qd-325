@@ -60,3 +60,54 @@ than the address-space limit (even incompressible ones) export successfully.
 Restore spools bodies to a local temporary file, whose size is bounded by the
 90 KiB line limit, so it also runs inside a 64 MiB address space.
 
+## Subscriber fanout and online generations
+
+`Inbox.replace_routes(routes)` atomically replaces the whole routing table.
+`routes` maps each subscriber name to `(generation, selectors)`; a table has
+at most 512 active subscribers and a database records at most 2048 distinct
+`(subscriber, generation)` pairs cumulatively. `generation` is a strict int in
+`1..2**31-1` (booleans are rejected) and `selectors` is a tuple of 1..4
+`(sender, prefix)` rules. Subscriber and sender names use the event identifier
+rule (`[A-Za-z0-9_-]{1,64}`); `prefix` is either empty (matches every event)
+or follows the same rule. Senders match exactly and `prefix` matches the event
+id by prefix; several rules hitting one subscription deliver the event only
+once. An empty table stops all fanout. Every validation failure raises
+`ValueError` before the old table is disturbed; the cumulative-pair limit is
+enforced inside the replacement transaction so an over-limit replacement
+rolls back. Re-installing a known `(subscriber, generation)` pair keeps its
+assignment stream, batch and confirmation progress.
+
+Every event accepted with status 201 is fanned out inside the same
+transaction that inserts it: the route table visible at that commit point
+decides all recipients. Verified retries (200/409), capacity rejections (503)
+and signature failures never create deliveries. Switching a subscriber to a
+new generation only affects events committed afterwards; history assigned to
+an old generation is never moved, and removed/replaced subscriptions keep
+reading their assigned events from the original generation.
+
+`pull_delivery(subscriber, generation)` returns `None` when nothing is
+deliverable, otherwise `(ticket, rows)` with at most 32
+`(sender, event, body)` tuples in receipt order. Each pair has at most one
+open batch: repeated pulls, concurrent pulls from threads or processes and
+reopening the database all return the same ticket and rows. The ticket is a
+random non-empty string unique in the database and is never reused.
+
+`finish_delivery(subscriber, generation, ticket, done)` ends the open batch
+and confirms exactly the entries named by `done`, a tuple of distinct
+non-negative integer indices into the returned rows (booleans are not
+integers). It returns `'committed'`. Unknown, ended or generation-mismatched
+tickets return `'stale'` without changing state. Malformed arguments or an
+index outside the valid batch raise `ValueError` atomically. Unconfirmed
+batch entries and later assignments form the next batch in receipt order;
+confirmed positions never reappear. Delivery state is fully separate from
+the legacy `claim`/`ack` inbox leases in both directions.
+
+Assignment streams are stored compactly per pair as LEB128 rowid-delta chunks
+(zlib-compressed once sealed, with one small mutable tail) plus a
+confirmation bitmap and the persisted open-batch position list, so a dense
+fanout of 8192 events to 510 always-matching subscribers adds under 1 MiB of
+persistent file size over the events-only database. Fanout tables are created
+with `CREATE TABLE IF NOT EXISTS`, so existing databases open directly.
+Disaster-recovery restore never backfills deliveries for archived events and
+never alters existing subscription deliveries or progress.
+

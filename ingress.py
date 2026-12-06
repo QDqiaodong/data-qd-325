@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import tempfile
 import time
+import zlib
 from bisect import bisect_right
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler
@@ -38,6 +39,17 @@ NOW_MAX = 2 ** 63 - 301
 MAX_SENDERS = 6
 MAX_PREFIX = 16
 
+# Subscriber fanout limits from the routing contract.
+MAX_ACTIVE_SUBSCRIBERS = 512
+MAX_CUMULATIVE_PAIRS = 2048
+MAX_GENERATION = 2 ** 31 - 1
+MAX_SELECTORS_PER_ROUTE = 4
+MAX_DELIVERY_ROWS = 32
+# Assignments packed into one raw LEB128-delta tail chunk before it is
+# compressed and sealed.  The active tail stays small so appends are cheap
+# read-modify-write updates while sealed streams remain highly compressible.
+DELIVERY_CHUNK_CAP = 128
+
 _CREATE_EVENTS = (
     'CREATE TABLE IF NOT EXISTS events ('
     'sender TEXT, event TEXT, body BLOB, '
@@ -56,6 +68,54 @@ _CREATE_CLAIM_ITEMS = (
     'PRIMARY KEY(token, sender, pos))'
 )
 
+# --- Subscriber fanout -----------------------------------------------------
+# Every (subscriber, generation) pair ever installed is kept forever; the
+# count of these rows is the cumulative 2048-pair limit.  ``routes`` is the
+# atomically replaced active table (one row per active subscriber).
+_CREATE_ROUTE_PAIRS = (
+    'CREATE TABLE IF NOT EXISTS route_pairs ('
+    'id INTEGER PRIMARY KEY, '
+    'subscriber TEXT NOT NULL, generation INTEGER NOT NULL, '
+    'UNIQUE(subscriber, generation))'
+)
+_CREATE_ROUTES = (
+    'CREATE TABLE IF NOT EXISTS routes ('
+    'subscriber TEXT PRIMARY KEY, generation INTEGER NOT NULL, '
+    'selectors TEXT NOT NULL)'
+)
+# Per-pair assignment stream: sealed, zlib-compressed LEB128 delta chunks
+# plus one small mutable raw tail chunk.  Values are events.rowid references
+# in receipt (fanout) order; appends never move or rewrite sealed history.
+_CREATE_DELIVERY_TAIL = (
+    'CREATE TABLE IF NOT EXISTS dl_tail ('
+    'pair_id INTEGER PRIMARY KEY, chunk_no INTEGER NOT NULL, '
+    'cnt INTEGER NOT NULL, last_rowid INTEGER NOT NULL DEFAULT 0, '
+    'data BLOB NOT NULL)'
+)
+_CREATE_DELIVERY_CHUNKS = (
+    'CREATE TABLE IF NOT EXISTS dl_chunks ('
+    'pair_id INTEGER NOT NULL, chunk_no INTEGER NOT NULL, '
+    'data BLOB NOT NULL, '
+    'PRIMARY KEY(pair_id, chunk_no)) WITHOUT ROWID'
+)
+# Bit i set means sequence position i of the pair's stream was confirmed.
+_CREATE_DELIVERY_BITMAPS = (
+    'CREATE TABLE IF NOT EXISTS dl_bitmaps ('
+    'pair_id INTEGER PRIMARY KEY, bits BLOB NOT NULL)'
+)
+# At most one 'open' batch per pair (partial unique index below).  ``positions``
+# packs the stream positions (LEB128) in returned-row order.
+_CREATE_DELIVERY_BATCHES = (
+    'CREATE TABLE IF NOT EXISTS dl_batches ('
+    'token TEXT PRIMARY KEY, pair_id INTEGER NOT NULL, '
+    "status TEXT NOT NULL CHECK(status IN ('open','ended')), "
+    'positions BLOB NOT NULL)'
+)
+_CREATE_DELIVERY_BATCH_OPEN_INDEX = (
+    'CREATE UNIQUE INDEX IF NOT EXISTS dl_batches_open_pair '
+    "ON dl_batches(pair_id) WHERE status = 'open'"
+)
+
 
 def signature(key, sender, event, timestamp, body):
     prefix = f'webhook-inbox-v1\n{sender}\n{event}\n{timestamp}\n'.encode('ascii')
@@ -67,6 +127,66 @@ def _strict_int(value, low, high, name):
     if type(value) is not int or not (low <= value <= high):
         raise ValueError(f'{name} must be an integer in [{low}, {high}]')
     return value
+
+
+def _check_identifier(value, name):
+    if type(value) is not str or IDENTIFIER.fullmatch(value) is None:
+        raise ValueError(
+            f'{name} must be a non-empty string of 1 to 64 characters '
+            'from [A-Za-z0-9_-]')
+    return value
+
+
+def _leb_encode(value):
+    """Encode a non-negative integer as unsigned LEB128."""
+    if type(value) is not int or value < 0:
+        raise ValueError('LEB128 value must be a non-negative integer')
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _leb_encode_many(values):
+    return b''.join(_leb_encode(value) for value in values)
+
+
+def _leb_decode_all(data):
+    """Decode a concatenated run of unsigned LEB128 integers."""
+    values = []
+    accumulator = 0
+    shift = 0
+    for byte in data:
+        accumulator |= (byte & 0x7F) << shift
+        if byte & 0x80:
+            shift += 7
+            if shift > 63:
+                raise ValueError('invalid LEB128 stream')
+        else:
+            values.append(accumulator)
+            accumulator = 0
+            shift = 0
+    if shift:
+        raise ValueError('truncated LEB128 stream')
+    return values
+
+
+def _extend_leb_chunk(out, raw):
+    """Append absolute event rowids from one self-contained delta chunk.
+
+    The first LEB128 value is the chunk's first absolute rowid; every later
+    value is the positive gap to the preceding rowid.
+    """
+    values = _leb_decode_all(raw)
+    absolute = 0
+    for index, value in enumerate(values):
+        absolute = value if index == 0 else absolute + value
+        out.append(absolute)
 
 
 def _charge(body):
@@ -152,6 +272,13 @@ class Inbox:
             conn.execute(_CREATE_META)
             conn.execute(_CREATE_CLAIMS)
             conn.execute(_CREATE_CLAIM_ITEMS)
+            conn.execute(_CREATE_ROUTE_PAIRS)
+            conn.execute(_CREATE_ROUTES)
+            conn.execute(_CREATE_DELIVERY_TAIL)
+            conn.execute(_CREATE_DELIVERY_CHUNKS)
+            conn.execute(_CREATE_DELIVERY_BITMAPS)
+            conn.execute(_CREATE_DELIVERY_BATCHES)
+            conn.execute(_CREATE_DELIVERY_BATCH_OPEN_INDEX)
 
             stored_row = conn.execute("SELECT value FROM meta WHERE key='capacity'").fetchone()
             stored_capacity = stored_row[0] if stored_row is not None else None
@@ -217,16 +344,20 @@ class Inbox:
                 if used + charge > self._capacity:
                     result = 503
                 else:
-                    db.execute(
+                    cur = db.execute(
                         'INSERT INTO events(sender, event, body, state) '
                         "VALUES (?, ?, ?, 'pending')",
                         (sender, event, body))
+                    # Fanout shares this exact transaction/commit point: the
+                    # active route table read here decides every recipient.
+                    self._fanout_event(db, sender, event, cur.lastrowid)
                     result = 201
             else:
-                db.execute(
+                cur = db.execute(
                     'INSERT INTO events(sender, event, body, state) '
                     "VALUES (?, ?, ?, 'pending')",
                     (sender, event, body))
+                self._fanout_event(db, sender, event, cur.lastrowid)
                 result = 201
         return result
 
@@ -362,6 +493,272 @@ class Inbox:
                         "UPDATE claims SET status = 'ended' WHERE token = ?", (token,))
                     result = 'committed'
         return result
+
+    # ------------------------------------------------------------------
+    # Subscriber fanout and per-generation delivery batches
+    # ------------------------------------------------------------------
+    def replace_routes(self, routes):
+        """Atomically replace the entire active routing table.
+
+        ``routes`` maps each subscriber name to ``(generation, selectors)``
+        where ``selectors`` is a tuple of 1..4 ``(sender, prefix)`` rules.
+        Senders match exactly; ``prefix`` (empty means every event) matches
+        the event id by prefix.  A subscription matches an event at most once
+        even when several rules overlap.  At most 512 active subscribers and
+        2048 cumulative ``(subscriber, generation)`` pairs per database are
+        allowed.  Any validation failure raises ``ValueError`` and leaves the
+        previous table (and all progress) in effect.  Re-activating a known
+        ``(subscriber, generation)`` pair continues its stored progress.
+        """
+        if type(routes) is not dict:
+            raise ValueError('routes must be a dict of subscriber -> (generation, selectors)')
+        if len(routes) > MAX_ACTIVE_SUBSCRIBERS:
+            raise ValueError(
+                f'at most {MAX_ACTIVE_SUBSCRIBERS} active subscribers are supported')
+
+        normalized = []
+        for subscriber, route in routes.items():
+            _check_identifier(subscriber, 'subscriber')
+            if type(route) is not tuple or len(route) != 2:
+                raise ValueError('each route must be a (generation, selectors) tuple')
+            generation, selectors = route
+            _strict_int(generation, 1, MAX_GENERATION, 'generation')
+            if (type(selectors) is not tuple
+                    or not (1 <= len(selectors) <= MAX_SELECTORS_PER_ROUTE)):
+                raise ValueError(
+                    'selectors must be a tuple of 1 to 4 (sender, prefix) rules')
+            rules = []
+            for rule in selectors:
+                if type(rule) is not tuple or len(rule) != 2:
+                    raise ValueError('each selector must be a (sender, prefix) tuple')
+                sender, prefix = rule
+                _check_identifier(sender, 'selector sender')
+                if (type(prefix) is not str
+                        or (prefix != '' and IDENTIFIER.fullmatch(prefix) is None)):
+                    raise ValueError('selector prefix must be empty or an event identifier')
+                rules.append((sender, prefix))
+            normalized.append((subscriber, generation, rules))
+
+        with self._transaction() as db:
+            for subscriber, generation, _rules in normalized:
+                db.execute(
+                    'INSERT OR IGNORE INTO route_pairs(subscriber, generation) '
+                    'VALUES (?, ?)', (subscriber, generation))
+            pair_count = db.execute('SELECT COUNT(*) FROM route_pairs').fetchone()[0]
+            if pair_count > MAX_CUMULATIVE_PAIRS:
+                raise ValueError(
+                    f'at most {MAX_CUMULATIVE_PAIRS} (subscriber, generation) '
+                    'pairs may be recorded per database')
+            # Every known pair gets a tail row; an existing tail (and its
+            # un-sealed assignments) is preserved on re-activation.
+            db.execute(
+                'INSERT OR IGNORE INTO dl_tail('
+                'pair_id, chunk_no, cnt, last_rowid, data) '
+                'SELECT id, 0, 0, 0, ? FROM route_pairs', (b'',))
+            db.execute('DELETE FROM routes')
+            for subscriber, generation, rules in normalized:
+                db.execute(
+                    'INSERT INTO routes(subscriber, generation, selectors) '
+                    'VALUES (?, ?, ?)',
+                    (subscriber, generation,
+                     json.dumps(rules, separators=(',', ':'), ensure_ascii=False)))
+
+    def pull_delivery(self, subscriber, generation):
+        """Return the open batch for ``(subscriber, generation)`` or ``None``.
+
+        The batch is a ``(ticket, rows)`` pair with at most 32
+        ``(sender, event, body)`` rows in receipt order.  While a batch is
+        open every pull (same process, another process, or after reopening)
+        returns the identical ticket and rows.  A new batch is formed only
+        after the previous one has been ended by ``finish_delivery``.
+        """
+        _check_identifier(subscriber, 'subscriber')
+        _strict_int(generation, 1, MAX_GENERATION, 'generation')
+
+        with self._transaction() as db:
+            pair = db.execute(
+                'SELECT id FROM route_pairs WHERE subscriber = ? AND generation = ?',
+                (subscriber, generation)).fetchone()
+            if pair is None:
+                return None
+            pair_id = pair[0]
+            sequence = self._delivery_sequence(db, pair_id)
+
+            batch = db.execute(
+                "SELECT token, positions FROM dl_batches "
+                "WHERE pair_id = ? AND status = 'open'", (pair_id,)).fetchone()
+            if batch is not None:
+                token, packed_positions = batch
+                positions = _leb_decode_all(bytes(packed_positions))
+            else:
+                bitmap = self._confirmed_bitmap(db, pair_id)
+                positions = []
+                for pos in range(len(sequence)):
+                    byte_index = pos >> 3
+                    if (byte_index >= len(bitmap)
+                            or not (bitmap[byte_index] & (1 << (pos & 7)))):
+                        positions.append(pos)
+                        if len(positions) == MAX_DELIVERY_ROWS:
+                            break
+                if not positions:
+                    return None
+                token = 'dlv-' + secrets.token_hex(16)
+                db.execute(
+                    "INSERT INTO dl_batches(token, pair_id, status, positions) "
+                    "VALUES (?, ?, 'open', ?)",
+                    (token, pair_id, _leb_encode_many(positions)))
+
+            rows = []
+            for pos in positions:
+                event_row = db.execute(
+                    'SELECT sender, event, body FROM events WHERE rowid = ?',
+                    (sequence[pos],)).fetchone()
+                if event_row is None:
+                    raise RuntimeError('delivery references an event that no longer exists')
+                rows.append(event_row)
+            return token, tuple(rows)
+
+    def finish_delivery(self, subscriber, generation, ticket, done):
+        """Confirm selected indices of the open delivery batch and end it.
+
+        ``done`` is a tuple of distinct non-negative integer indices into the
+        rows returned by ``pull_delivery``.  Only those entries are marked
+        confirmed; every other batch entry and all later assignments form the
+        next batch in receipt order.  Returns ``'committed'``, or ``'stale'``
+        for an unknown, ended or generation-mismatched ticket (without
+        changing state).  Malformed arguments or an index outside the valid
+        batch range raise ``ValueError`` atomically.
+        """
+        _check_identifier(subscriber, 'subscriber')
+        _strict_int(generation, 1, MAX_GENERATION, 'generation')
+        if type(ticket) is not str:
+            raise ValueError('ticket must be a string')
+        if type(done) is not tuple:
+            raise ValueError('done must be a tuple of distinct non-negative indices')
+        indices = []
+        seen = set()
+        for index in done:
+            # ``type is int`` rejects bool even though bool subclasses int.
+            if type(index) is not int or index < 0:
+                raise ValueError('done indices must be non-negative integers')
+            if index in seen:
+                raise ValueError('done indices must be distinct')
+            seen.add(index)
+            indices.append(index)
+
+        with self._transaction() as db:
+            batch = db.execute(
+                'SELECT b.pair_id, b.status, b.positions, '
+                'p.subscriber, p.generation '
+                'FROM dl_batches AS b JOIN route_pairs AS p ON p.id = b.pair_id '
+                'WHERE b.token = ?', (ticket,)).fetchone()
+            if batch is None:
+                return 'stale'
+            pair_id, status, packed_positions, batch_subscriber, batch_generation = batch
+            if (batch_subscriber != subscriber or batch_generation != generation
+                    or status != 'open'):
+                return 'stale'
+
+            positions = _leb_decode_all(bytes(packed_positions))
+            for index in indices:
+                if index >= len(positions):
+                    raise ValueError('done index is outside the valid batch range')
+
+            self._mark_confirmed(
+                db, pair_id, [positions[index] for index in indices])
+            db.execute(
+                "UPDATE dl_batches SET status = 'ended' WHERE token = ?", (ticket,))
+            return 'committed'
+
+    def _fanout_event(self, db, sender, event, rowid):
+        """Assign one newly inserted event to all routes active in ``db``.
+
+        The caller's transaction owns the event insert; reading ``routes``
+        here and inserting the assignments in the same transaction gives the
+        single commit point required by the contract.  Each active
+        subscriber appears once, so overlapping selectors never duplicate a
+        delivery.
+        """
+        route_rows = db.execute(
+            'SELECT r.selectors, p.id '
+            'FROM routes AS r JOIN route_pairs AS p '
+            'ON p.subscriber = r.subscriber AND p.generation = r.generation'
+        ).fetchall()
+        for encoded_selectors, pair_id in route_rows:
+            try:
+                rules = json.loads(encoded_selectors)
+            except (ValueError, TypeError):
+                raise ValueError('stored route selectors are invalid') from None
+            for rule_sender, prefix in rules:
+                if rule_sender == sender and event.startswith(prefix):
+                    self._append_delivery(db, pair_id, rowid)
+                    break
+
+    def _append_delivery(self, db, pair_id, rowid):
+        """Append one event rowid to a pair's compact assignment stream."""
+        row = db.execute(
+            'SELECT chunk_no, cnt, data, last_rowid FROM dl_tail '
+            'WHERE pair_id = ?', (pair_id,)).fetchone()
+        if row is None:
+            # Defensive path; replace_routes normally provisions the tail.
+            db.execute(
+                'INSERT INTO dl_tail(pair_id, chunk_no, cnt, last_rowid, data) '
+                'VALUES (?, 0, 0, 0, ?)', (pair_id, b''))
+            chunk_no, cnt, data, last_rowid = 0, 0, b'', 0
+        else:
+            chunk_no, cnt, data, last_rowid = row
+        data = bytes(data) + _leb_encode(rowid - last_rowid)
+        cnt += 1
+        if cnt >= DELIVERY_CHUNK_CAP:
+            db.execute(
+                'INSERT INTO dl_chunks(pair_id, chunk_no, data) VALUES (?, ?, ?)',
+                (pair_id, chunk_no, zlib.compress(data, 6)))
+            db.execute(
+                'UPDATE dl_tail SET chunk_no = ?, cnt = 0, last_rowid = 0, data = ? '
+                'WHERE pair_id = ?', (chunk_no + 1, b'', pair_id))
+        else:
+            db.execute(
+                'UPDATE dl_tail SET cnt = ?, last_rowid = ?, data = ? '
+                'WHERE pair_id = ?', (cnt, rowid, data, pair_id))
+
+    def _delivery_sequence(self, db, pair_id):
+        """Decode a pair's assignment stream into event rowids in order."""
+        rowids = []
+        chunks = db.execute(
+            'SELECT data FROM dl_chunks WHERE pair_id = ? ORDER BY chunk_no',
+            (pair_id,)).fetchall()
+        for (data,) in chunks:
+            _extend_leb_chunk(rowids, zlib.decompress(bytes(data)))
+        tail = db.execute(
+            'SELECT data FROM dl_tail WHERE pair_id = ?', (pair_id,)).fetchone()
+        if tail is not None and tail[0]:
+            _extend_leb_chunk(rowids, bytes(tail[0]))
+        return rowids
+
+    def _confirmed_bitmap(self, db, pair_id):
+        row = db.execute(
+            'SELECT bits FROM dl_bitmaps WHERE pair_id = ?', (pair_id,)).fetchone()
+        return bytearray(row[0]) if row is not None else bytearray()
+
+    def _mark_confirmed(self, db, pair_id, positions):
+        if not positions:
+            return
+        bits = self._confirmed_bitmap(db, pair_id)
+        needed = max(positions) // 8 + 1
+        if len(bits) < needed:
+            bits.extend(b'\x00' * (needed - len(bits)))
+        for position in positions:
+            bits[position >> 3] |= 1 << (position & 7)
+        blob = bytes(bits)
+        exists = db.execute(
+            'SELECT 1 FROM dl_bitmaps WHERE pair_id = ?', (pair_id,)).fetchone()
+        if exists is None:
+            db.execute(
+                'INSERT INTO dl_bitmaps(pair_id, bits) VALUES (?, ?)',
+                (pair_id, blob))
+        else:
+            db.execute(
+                'UPDATE dl_bitmaps SET bits = ? WHERE pair_id = ?', (blob, pair_id))
 
     def write_archive(self, sink, *, scratch_dir):
         """Export every event to ``sink`` as a JSON Lines archive.
