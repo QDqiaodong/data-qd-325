@@ -13,6 +13,7 @@ and the catalog coordinates cross-process deduplication and crash recovery
 without storing event bodies.
 """
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -1135,6 +1136,109 @@ def _claimed(db, sender, event, now):
     return bool(rows)
 
 
+# --- Multi-part grouped projections ----------------------------------------
+# A projection is a separate local SQLite database that consumes the delivery
+# stream of one bound ``(subscriber, generation)`` pair of an :class:`Inbox`.
+# Each delivery body is a UTF-8 JSON object describing one part of a
+# multi-part update group; the projection assembles groups, validates them
+# and settles publishable groups against its own key/version table.  Source
+# deliveries are only acknowledged in the inbox once the projection has taken
+# durable responsibility for them.
+PROJ_GROUP_MAX = 2048
+PROJ_EXPECT_MAX = 2 ** 31 - 2
+PROJ_FETCH_BATCH = 64
+_PROJ_LOCK_SUFFIX = '.pump.lock'
+
+_PROJ_DDL = (
+    # One row per known group; ``state`` is its terminal outcome while open.
+    'CREATE TABLE IF NOT EXISTS proj_groups ('
+    'sender TEXT NOT NULL, grp TEXT NOT NULL, '
+    "state TEXT NOT NULL DEFAULT 'open', "
+    'count INTEGER NOT NULL, first_pos INTEGER NOT NULL, '
+    'complete_pos INTEGER, '
+    'PRIMARY KEY(sender, grp)) WITHOUT ROWID',
+    # One row per (group, part index) ever durably taken over.  The unique
+    # index makes identical retries count once; a second part carrying the
+    # same index but different content terminates the group as invalid.
+    'CREATE TABLE IF NOT EXISTS proj_parts ('
+    'sender TEXT NOT NULL, grp TEXT NOT NULL, idx INTEGER NOT NULL, '
+    'pos INTEGER NOT NULL, key TEXT NOT NULL, expect INTEGER NOT NULL, '
+    'value TEXT NOT NULL, '
+    'PRIMARY KEY(sender, grp, idx)) WITHOUT ROWID',
+    # The projected key/value store with optimistic version numbers.
+    'CREATE TABLE IF NOT EXISTS proj_kv ('
+    'key TEXT PRIMARY KEY, version INTEGER NOT NULL, value TEXT NOT NULL) '
+    'WITHOUT ROWID',
+    # Every delivery position the projection has taken over, including
+    # malformed ones, so the source stream may be durably acknowledged.
+    'CREATE TABLE IF NOT EXISTS proj_taken ('
+    'pos INTEGER PRIMARY KEY) WITHOUT ROWID',
+    'CREATE TABLE IF NOT EXISTS proj_meta (key TEXT PRIMARY KEY, value TEXT)',
+)
+
+
+class ProjectionBusy(RuntimeError):
+    """Raised when another process already runs ``pump`` for a projection."""
+
+
+def _parse_part(body):
+    """Validate one delivery body as a multi-part group part.
+
+    Returns ``(group, index, count, key, expect, value)`` or ``None`` when
+    the body does not match the exact six-field contract.  Strict
+    ``type(...) is int`` checks deliberately reject booleans; duplicate JSON
+    keys and any non-object structure are also rejected.
+    """
+    if not isinstance(body, (bytes, bytearray)):
+        return None
+    try:
+        text = bytes(body).decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+
+    top_level = {}
+    depth = 0
+
+    def hook(pairs):
+        nonlocal depth
+        depth += 1
+        if depth == 1:
+            names = [name for name, _value in pairs]
+            if len(names) != len(set(names)):
+                raise ValueError('duplicate JSON object key')
+            top_level.clear()
+            top_level.update(dict(pairs))
+        return dict(pairs)
+
+    try:
+        document = json.loads(text, object_pairs_hook=hook)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if type(document) is not dict or set(top_level) != {
+            'group', 'index', 'count', 'key', 'expect', 'value'}:
+        return None
+    group = top_level['group']
+    index = top_level['index']
+    count = top_level['count']
+    key = top_level['key']
+    expect = top_level['expect']
+    value = top_level['value']
+    if (type(group) is not str or IDENTIFIER.fullmatch(group) is None
+            or type(key) is not str or IDENTIFIER.fullmatch(key) is None):
+        return None
+    if (type(count) is not int or not (1 <= count <= PROJ_GROUP_MAX)
+            or type(index) is not int or not (0 <= index < count)
+            or type(expect) is not int or not (0 <= expect <= PROJ_EXPECT_MAX)):
+        return None
+    if type(value) is not str:
+        return None
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return None
+    return group, index, count, key, expect, value
+
+
 def _write_all(sink, data):
     data = bytes(data)
     total = len(data)
@@ -1829,3 +1933,508 @@ class ShardedInbox:
                 'AND attempt = ? AND seq IS NOT NULL',
                 (sender, event, attempt))
             return cursor.rowcount > 0
+
+
+
+# --- Projection implementation ---------------------------------------------
+
+def _proj_connect(path):
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+    conn.execute('PRAGMA busy_timeout=10000')
+    # WAL lets other processes read get()/outcome() while a pump holds a
+    # write transaction; FULL sync makes every takeover/outcome durable
+    # before the corresponding source delivery is confirmed.
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA synchronous=FULL')
+    return conn
+
+
+class Projection:
+    """Local grouped projection of one bound subscriber generation.
+
+    ``Projection(inbox, path, subscriber, generation, *, after_publish=None)``
+    binds a projection database at ``path`` to the ``(subscriber,
+    generation)`` delivery pair of ``inbox`` (an :class:`Inbox` handle or its
+    database path).  The bound generation exists solely for projection
+    consumption: :meth:`pump` is its only consumer.  At most one
+    :meth:`pump` runs per projection at a time, enforced across processes
+    with an advisory file lock (a second attempt raises
+    :class:`ProjectionBusy`).  Other processes may open the projection and
+    read :meth:`get`/:meth:`outcome` at any time, and a projection reopens
+    with the original arguments after the owning process exits.
+    """
+
+    def __init__(self, inbox, path, subscriber, generation, *,
+                 after_publish=None):
+        if isinstance(inbox, Inbox):
+            inbox_path = inbox.path
+        elif isinstance(inbox, (str, os.PathLike)) and not isinstance(inbox, bytes):
+            inbox_path = os.fspath(inbox)
+        else:
+            raise ValueError('inbox must be an Inbox handle or a database path')
+        if isinstance(path, bytes) or not isinstance(path, (str, os.PathLike)):
+            raise ValueError('projection path must be a string or path-like')
+        _check_identifier(subscriber, 'subscriber')
+        _strict_int(generation, 1, MAX_GENERATION, 'generation')
+        if after_publish is not None and not callable(after_publish):
+            raise ValueError('after_publish must be callable or None')
+
+        self.inbox_path = os.path.abspath(inbox_path)
+        self.path = os.path.abspath(os.fspath(path))
+        self.subscriber = subscriber
+        self.generation = generation
+        self._after_publish = after_publish
+        # An Inbox handle on the source database supplies the existing batch
+        # and stream machinery without duplicating its encoding logic.
+        self._inbox = Inbox(self.inbox_path)
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        conn = _proj_connect(self.path)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                for ddl in _PROJ_DDL:
+                    conn.execute(ddl)
+                binding = {
+                    'inbox': self.inbox_path,
+                    'subscriber': subscriber,
+                    'generation': generation,
+                }
+                stored = conn.execute(
+                    'SELECT value FROM proj_meta WHERE key = ?',
+                    ('binding',)).fetchone()
+                if stored is None:
+                    conn.execute(
+                        'INSERT INTO proj_meta(key, value) VALUES (?, ?)',
+                        ('binding', json.dumps(binding,
+                                               separators=(',', ':'),
+                                               ensure_ascii=False)))
+                else:
+                    try:
+                        previous = json.loads(stored[0])
+                    except (ValueError, TypeError):
+                        raise ValueError(
+                            'the stored projection binding is corrupt') from None
+                    if previous != binding:
+                        raise ValueError(
+                            'projection arguments differ from the binding '
+                            'stored in this database')
+                conn.execute('COMMIT')
+            except BaseException:
+                try:
+                    conn.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                raise
+        finally:
+            conn.close()
+
+    # -- read-only helpers --------------------------------------------------
+    def get(self, key):
+        """Return the current ``(version, value)`` for ``key`` or ``None``."""
+        _check_identifier(key, 'key')
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            row = db.execute(
+                'SELECT version, value FROM proj_kv WHERE key = ?',
+                (key,)).fetchone()
+        return None if row is None else (row[0], row[1])
+
+    def outcome(self, sender, group):
+        """Return the terminal result of group ``(sender, group)`` or ``None``.
+
+        The result is one of ``'applied'``, ``'conflict'`` or ``'invalid'``;
+        an unknown or still-open group yields ``None``.
+        """
+        _check_identifier(sender, 'sender')
+        _check_identifier(group, 'group')
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            row = db.execute(
+                "SELECT state FROM proj_groups WHERE sender = ? AND grp = ? "
+                "AND state != 'open'", (sender, group)).fetchone()
+        return None if row is None else row[0]
+
+    # -- pump ---------------------------------------------------------------
+    def pump(self):
+        """Advance every delivery already assigned when this call began.
+
+        The bound pair's assignment stream is snapshotted at call entry; the
+        call still returns when the stream is empty or groups are waiting on
+        missing parts, and deliveries assigned while pumping are left for the
+        next call.  Returns the number of source deliveries processed.  Only
+        one pump runs per projection at a time (across processes too); a
+        concurrent attempt raises :class:`ProjectionBusy`.
+        """
+        lock_path = self.path + _PROJ_LOCK_SUFFIX
+        with open(lock_path, 'a+') as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ProjectionBusy(
+                    'another pump is already running for this projection') \
+                    from None
+            try:
+                return self._pump_locked()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _pump_locked(self):
+        pair_id = self._pair_id()
+        # Snapshot: only deliveries assigned before the call started are in
+        # scope for this pump.
+        target = self._stream_length(pair_id)
+        if target == 0:
+            return 0
+
+        processed = 0
+        while True:
+            opened = self._inbox.pull_delivery(
+                self.subscriber, self.generation)
+            if opened is None:
+                break
+            ticket, rows = opened
+            # The open batch is a window over stream positions; drop entries
+            # assigned after this pump's snapshot.  Parse each body exactly
+            # once and thread the parsed part through span planning and
+            # ingestion.
+            positions = self._batch_positions(ticket)
+            in_scope = []
+            for index, row in enumerate(rows):
+                position = positions[index]
+                if position < target:
+                    sender, _event, body = row
+                    in_scope.append(
+                        (position, sender, bytes(body),
+                         _parse_part(bytes(body))))
+            if not in_scope:
+                break
+
+            # Split the in-scope window into safe spans.  A span ends only
+            # after the last in-window part of every group it contains: this
+            # guarantees (a) a later part can still invalidate a group that
+            # an earlier part momentarily completed, because the span stays
+            # open until the group's last in-window part passes, and (b) each
+            # terminal outcome is committed -- and its after_publish callback
+            # fired -- immediately after the source delivery that triggered
+            # it, and before that delivery is confirmed.
+            planner = _proj_connect(self.path)
+            try:
+                spans = self._plan_spans(planner, in_scope)
+            finally:
+                planner.close()
+            for span in spans:
+                newly_published = []
+                completed = []
+                proj = _proj_connect(self.path)
+                try:
+                    proj.execute('BEGIN IMMEDIATE')
+                    try:
+                        for position, sender, _body, parsed in span:
+                            if proj.execute(
+                                    'SELECT 1 FROM proj_taken WHERE pos = ?',
+                                    (position,)).fetchone() is not None:
+                                # Replaying an unconfirmed batch after a
+                                # crash: takeover and any settlement already
+                                # happened, so nothing is published again.
+                                continue
+                            proj.execute(
+                                'INSERT INTO proj_taken(pos) VALUES (?)',
+                                (position,))
+                            if parsed is None:
+                                # A malformed delivery terminates nothing and
+                                # changes no projection state beyond the
+                                # durable takeover marker, yet may still be
+                                # acknowledged.
+                                continue
+                            group, index, count, key, expect, value = parsed
+                            if self._ingest(proj, position, sender, group,
+                                            index, count, key, expect, value,
+                                            newly_published, completed):
+                                completed.append((sender, group, position))
+                        # Settle every still-open completed group at the
+                        # span boundary, in first-completion order.  A group
+                        # that becomes terminal here is safe even though the
+                        # span planner saw it as open before the transaction.
+                        for sender, group, position in completed:
+                            self._settle(proj, sender, group, position,
+                                         newly_published)
+                        proj.execute('COMMIT')
+                    except BaseException:
+                        try:
+                            proj.execute('ROLLBACK')
+                        except sqlite3.Error:
+                            pass
+                        raise
+                finally:
+                    proj.close()
+
+                # The terminal outcomes above are durable before their
+                # triggering source deliveries are confirmed; the callback
+                # runs before that confirmation as well.  A process exiting
+                # inside a callback leaves the outcome durable and the batch
+                # unconfirmed, so a reopened pump resumes without re-applying
+                # anything or reusing a stale version judgement.
+                if self._after_publish is not None:
+                    for sender, group, result in newly_published:
+                        self._after_publish(sender, group, result)
+
+            # Every in-scope delivery now has a durable result or a durable
+            # takeover marker, so the whole source batch can be confirmed.
+            self._inbox.finish_delivery(
+                self.subscriber, self.generation, ticket,
+                tuple(index for index in range(len(in_scope))))
+            processed += len(in_scope)
+            if in_scope[-1][0] >= target - 1:
+                break
+        return processed
+
+    def _plan_spans(self, db, in_scope):
+        """Cut a delivery window into safe transaction spans.
+
+        A span boundary is safe after an entry only when every well-formed
+        group that has appeared in the span either (a) still has more parts
+        later in the window, in which case the span stays open, or (b) is
+        already terminal, or (c) completes inside this window.  A group left
+        genuinely incomplete (missing parts that will arrive in a later
+        pump) cannot be settled or invalidated now, so it never blocks a
+        boundary: its assembly is simply persisted and a later pump resumes
+        it.  Malformed entries never delay a boundary.
+        """
+        last_seen = {}
+        in_window_parts = {}
+        for offset, (_position, sender, _body, parsed) in enumerate(in_scope):
+            if parsed is not None:
+                identity = (sender, parsed[0])
+                last_seen[identity] = offset
+                in_window_parts.setdefault(identity, []).append(parsed)
+        spans = []
+        current = []
+        span_needs = set()
+        for offset, entry in enumerate(in_scope):
+            current.append(entry)
+            _position, sender, _body, parsed = entry
+            if parsed is not None:
+                identity = (sender, parsed[0])
+                if last_seen[identity] > offset:
+                    # More parts of this group remain inside this window.
+                    span_needs.add(identity)
+                elif self._group_completes(db, identity,
+                                           in_window_parts[identity]):
+                    # Terminal already, or fully assembled inside the
+                    # window: it is settled in this span and releases the
+                    # boundary.
+                    span_needs.discard(identity)
+                # Otherwise the group is still missing parts; it holds no
+                # boundary because nothing about it can become terminal yet.
+            if not span_needs:
+                spans.append(current)
+                current = []
+        if current:
+            spans.append(current)
+        return spans
+
+    def _group_completes(self, db, identity, window_parts):
+        """Whether a group has all its distinct indices after this window.
+
+        Uses only stored state plus the in-window parts, without mutating
+        anything (the pump's write transaction is the authority that
+        applies them).
+        """
+        window_indices = {parsed[1] for parsed in window_parts}
+        group_row = db.execute(
+            'SELECT state, count FROM proj_groups WHERE sender = ? AND grp = ?',
+            identity).fetchone()
+        if group_row is None:
+            # The group is introduced inside the window; its declared count
+            # is taken from any well-formed part (all well-formed parts of a
+            # valid group agree, otherwise the pump terminates it invalid).
+            return len(window_indices) >= window_parts[0][2]
+        if group_row[0] != 'open':
+            return True  # already terminal: nothing can extend it
+        count = group_row[1]
+        if len(window_indices) >= count:
+            return True
+        stored = db.execute(
+            'SELECT COUNT(*) FROM proj_parts WHERE sender = ? AND grp = ?',
+            identity).fetchone()[0]
+        return stored + len(window_indices) >= count
+
+    def _pair_id(self):
+        with closing(sqlite3.connect(self.inbox_path, timeout=10)) as db:
+            row = db.execute(
+                'SELECT id FROM route_pairs WHERE subscriber = ? '
+                'AND generation = ?',
+                (self.subscriber, self.generation)).fetchone()
+        if row is None:
+            raise ValueError(
+                f'no subscription pair {(self.subscriber, self.generation)!r} '
+                'exists in the inbox')
+        return row[0]
+
+    def _stream_length(self, pair_id):
+        """Number of assignments in the pair's stream at this instant."""
+        with closing(sqlite3.connect(self.inbox_path, timeout=10)) as db:
+            length = 0
+            for (data,) in db.execute(
+                    'SELECT data FROM dl_chunks WHERE pair_id = ? '
+                    'ORDER BY chunk_no', (pair_id,)):
+                length += len(_leb_decode_all(zlib.decompress(bytes(data))))
+            tail = db.execute(
+                'SELECT data FROM dl_tail WHERE pair_id = ?',
+                (pair_id,)).fetchone()
+            if tail is not None and tail[0]:
+                length += len(_leb_decode_all(bytes(tail[0])))
+            return length
+
+    def _batch_positions(self, ticket):
+        """All stream positions covered by open ticket, in batch order."""
+        with closing(sqlite3.connect(self.inbox_path, timeout=10)) as db:
+            packed = db.execute(
+                'SELECT positions FROM dl_batches WHERE token = ?',
+                (ticket,)).fetchone()[0]
+        return _leb_decode_all(bytes(packed))
+
+    # -- group assembly and settlement --------------------------------------
+    def _ingest(self, db, position, sender, group, index, count, key,
+                expect, value, newly_published, completed):
+        """Assemble one part into its group.
+
+        Returns ``True`` when the group became fully assembled with this
+        part (it is then settled by the caller at the batch boundary).
+        Invalidity is terminal and recorded immediately; a group that
+        completed earlier in the same batch but is invalidated later is
+        removed from the pending-settlement list.
+        """
+        row = db.execute(
+            'SELECT state, count FROM proj_groups WHERE sender = ? AND grp = ?',
+            (sender, group)).fetchone()
+        if row is None:
+            db.execute(
+                'INSERT INTO proj_groups(sender, grp, state, count, '
+                'first_pos) VALUES (?, ?, ?, ?, ?)',
+                (sender, group, 'open', count, position))
+        elif row[0] != 'open':
+            # Terminal groups never reopen: late parts, identical or not, are
+            # ignored once the outcome is durable.
+            return False
+        elif row[1] != count:
+            # An unfinished group whose part count disagrees is invalid.
+            self._terminate_invalid(db, sender, group, position,
+                                    newly_published, completed)
+            return False
+
+        existing = db.execute(
+            'SELECT key, expect, value FROM proj_parts '
+            'WHERE sender = ? AND grp = ? AND idx = ?',
+            (sender, group, index)).fetchone()
+        if existing is not None:
+            if existing == (key, expect, value):
+                return False  # an identical duplicate part counts once
+            self._terminate_invalid(db, sender, group, position,
+                                    newly_published, completed)
+            return False
+
+        # Different indices of one group must not update the same key.
+        clash = db.execute(
+            'SELECT 1 FROM proj_parts WHERE sender = ? AND grp = ? AND key = ?',
+            (sender, group, key)).fetchone()
+        if clash is not None:
+            self._terminate_invalid(db, sender, group, position,
+                                    newly_published, completed)
+            return False
+
+        db.execute(
+            'INSERT INTO proj_parts(sender, grp, idx, pos, key, expect, value) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (sender, group, index, position, key, expect, value))
+
+        distinct = db.execute(
+            'SELECT COUNT(*) FROM proj_parts WHERE sender = ? AND grp = ?',
+            (sender, group)).fetchone()[0]
+        if distinct > count:
+            self._terminate_invalid(db, sender, group, position,
+                                    newly_published, completed)
+            return False
+        return distinct == count
+
+    def _terminate_invalid(self, db, sender, group, position, newly_published,
+                           completed):
+        current = db.execute(
+            "SELECT state FROM proj_groups WHERE sender = ? AND grp = ?",
+            (sender, group)).fetchone()
+        if current is None or current[0] != 'open':
+            return
+        db.execute(
+            "UPDATE proj_groups SET state = 'invalid', complete_pos = ? "
+            'WHERE sender = ? AND grp = ?',
+            (position, sender, group))
+        newly_published.append((sender, group, 'invalid'))
+        # A group that had momentarily completed earlier in this batch must
+        # not be settled now that it is terminally invalid.
+        completed[:] = [item for item in completed
+                        if item[0] != sender or item[1] != group]
+
+    def _settle(self, db, sender, group, position, newly_published):
+        """Atomically apply or conflict a fully assembled valid group.
+
+        Every ``expect`` is compared against the current projected version
+        (a missing key reads as version 0) before any key is written, so a
+        single mismatch rejects the whole group -- even matching keys stay
+        untouched and it records ``conflict``.
+        """
+        group_row = db.execute(
+            "SELECT state FROM proj_groups WHERE sender = ? AND grp = ?",
+            (sender, group)).fetchone()
+        if group_row is None or group_row[0] != 'open':
+            return
+        # Phase 1: compare every ``expect`` against the current versions,
+        # streaming parts in bounded batches so a 2048-part group of 60 KiB
+        # values never has to fit in memory at once.  A missing key reads as
+        # version 0; one mismatch rejects the whole group.
+        check_cursor = db.execute(
+            'SELECT key, expect FROM proj_parts '
+            'WHERE sender = ? AND grp = ? ORDER BY idx',
+            (sender, group))
+        matches = True
+        while matches:
+            batch = check_cursor.fetchmany(PROJ_FETCH_BATCH)
+            if not batch:
+                break
+            for key, expect in batch:
+                stored = db.execute(
+                    'SELECT version FROM proj_kv WHERE key = ?',
+                    (key,)).fetchone()
+                version = 0 if stored is None else stored[0]
+                if version != expect:
+                    matches = False
+                    break
+        if matches:
+            result = 'applied'
+            # Phase 2: all expectations matched, so write (expect+1, value)
+            # per key.  Each key appears once (a duplicate-key group would
+            # have been terminated as invalid); the explicit target version
+            # is the part's expect plus one, evaluated inside this one
+            # transaction against the versions phase 1 observed.
+            apply_cursor = db.execute(
+                'SELECT key, expect, value FROM proj_parts '
+                'WHERE sender = ? AND grp = ? ORDER BY idx',
+                (sender, group))
+            while True:
+                batch = apply_cursor.fetchmany(PROJ_FETCH_BATCH)
+                if not batch:
+                    break
+                for key, expect, value in batch:
+                    db.execute(
+                        'INSERT INTO proj_kv(key, version, value) '
+                        'VALUES (?, ?, ?) '
+                        'ON CONFLICT(key) DO UPDATE SET '
+                        'version = excluded.version, value = excluded.value',
+                        (key, expect + 1, value))
+        else:
+            result = 'conflict'
+        db.execute(
+            'UPDATE proj_groups SET state = ?, complete_pos = ? '
+            'WHERE sender = ? AND grp = ?',
+            (result, position, sender, group))
+        newly_published.append((sender, group, result))

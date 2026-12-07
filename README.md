@@ -220,3 +220,56 @@ The catalog tables used for ordering are created with
 and instance columns plus a delivery-state column in place), so an existing
 catalog upgrades on reopen without touching shard files.
 
+## Multi-part change groups and atomic projections
+
+A configuration publisher may split one multi-key update into several
+webhook deliveries. `ingress.Projection(inbox, path, subscriber, generation,
+*, after_publish=None)` binds a separate local SQLite database at `path` to
+one `(subscriber, generation)` delivery pair of an `Inbox` (passed as a
+handle or its database path). The bound generation exists solely for
+projection consumption; `pump()` is its only consumer. A projection reopens
+with the original arguments (mismatched bindings raise `ValueError`), other
+processes may open it read-only at any time, and at most one `pump()` runs
+per projection at a time — a concurrent attempt, in another process too,
+raises `ProjectionBusy` (an advisory `flock` on a sidecar lock file).
+
+Each delivery body is a UTF-8 JSON object with exactly the fields
+`group,index,count,key,expect,value`. A group's identity is
+`(sender, group)` with `group` and `key` following the event-identifier
+rule; `count` is 1–2048, `index` is 0..count-1, `expect` is
+0..2**31-2 (booleans are not integers) and `value` is a UTF-8 encodable
+string. Parts may arrive out of order, a group may be larger than the
+normal 32-row subscription batch and groups may interleave inside one
+batch. A body that does not match the contract terminates nothing and
+changes no projection state, but is durably taken over and can still be
+acknowledged. For an unfinished group, an inconsistent part count, two
+different contents for the same index, or two different indices updating
+the same key terminate the whole group as `invalid`; byte-identical parts
+count once, and a terminal group never reopens on a late part.
+
+Publishable groups settle at the position where their parts first assemble,
+and a complete group can publish while earlier groups are still missing
+parts. At settlement every `expect` is compared against the current
+projected version (a missing key reads as version 0): only when all
+expectations match does the group atomically write each key's
+`(expect+1, value)` and record `applied`; one mismatch records `conflict`
+and writes nothing, not even the matching keys. `get(key)` returns the
+current `(version, value)` or `None`; `outcome(sender, group)` returns
+`applied`, `conflict`, `invalid` or `None` for an unknown/open group.
+
+`pump()` snapshots the pair's assignment stream at call entry and advances
+only the deliveries already assigned then, returning when the stream is
+empty or groups are waiting on missing parts. A source delivery is
+confirmed only after the target has its durable terminal result or a
+durable takeover marker. The moment a group's terminal state first becomes
+durable, `after_publish(sender, group, result)` runs — before the source
+delivery that triggered the state is confirmed. Exiting the process inside
+the callback leaves the outcome durable and the source batch unconfirmed;
+reopening and pumping again resumes the remaining deliveries without
+re-applying the group or reusing a stale version judgement, and the
+callback is not fired twice. The normal 32-row subscription batches, main
+queue, HTTP intake and retry semantics are unchanged. Parts are stored and
+settled in bounded streaming batches, so a 1280-part group of roughly
+60 KiB values publishes inside a 64 MiB address space, and stopping in the
+missing-part state loses no part on reopen.
+
