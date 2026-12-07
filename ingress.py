@@ -21,6 +21,7 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import threading
 import time
 import zlib
 from bisect import bisect_right
@@ -63,6 +64,21 @@ SHARD_COUNT_MIN = 2
 SHARD_COUNT_MAX = 16
 SHARD_BUSY_MS = 1000
 DIRECTORY_BUSY_MS = 2000
+
+# Ordered cross-shard consumption.  The ordered queue is built purely inside
+# the directory catalog: the catalog records per-sender sequence positions and
+# leases but never an event body.  At most this many *new* (post-upgrade)
+# identities are tracked per directory; legacy rows never count against it.
+ORDERED_IDENTITIES_MAX = 100_000
+# A locked shard must make its sender skippable within two seconds.  The
+# shard lock waits share this one budget; the remaining tenth of a second
+# reserves directory transactions and connection overhead.
+ORDERED_LOCK_BUDGET_SECONDS = 1.9
+# A still-registered instance whose heartbeat is older than this is treated as
+# dead, so its interrupted receipt attempt counts as ended.
+INSTANCE_STALE_SECONDS = 1.0
+INSTANCE_HEARTBEAT_SECONDS = 0.2
+_ORDERED_TOKEN_PREFIX = 'ord-'
 
 _MAPPING_META_KEY = 'shard-mapping-v1'
 
@@ -1204,14 +1220,32 @@ _DIR_DDL = (
     # coordination row is committed while the shard receipt may still be in
     # flight (or the process may have died in the callback window);
     # ``phase='located'`` is set only after the shard transaction committed.
-    # No body bytes are ever stored here.
+    # ``seq``/``instance_id``/``ordered_state`` power the ordered consumer;
+    # legacy rows keep NULL sequence positions and never join an ordered
+    # queue.  No body bytes are ever stored here.
     'CREATE TABLE IF NOT EXISTS identity_locations ('
     'sender TEXT NOT NULL, event TEXT NOT NULL, shard TEXT NOT NULL, '
     "phase TEXT NOT NULL CHECK(phase IN ('claim','located')), "
     'attempt TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, '
+    'seq INTEGER, instance_id TEXT, '
+    "ordered_state TEXT NOT NULL DEFAULT 'located', "
     'PRIMARY KEY(sender, event))',
     'CREATE INDEX IF NOT EXISTS idx_identity_locations_shard '
     'ON identity_locations(shard)',
+    # One active ordered lease per sender at any time.  The lease pins the
+    # exact head identity it handed out; acknowledgement touches only the
+    # catalog, never the body's original shard.
+    'CREATE TABLE IF NOT EXISTS order_leases ('
+    'token TEXT PRIMARY KEY, sender TEXT NOT NULL, event TEXT NOT NULL, '
+    'shard TEXT NOT NULL, issued_at INTEGER NOT NULL, ttl INTEGER NOT NULL, '
+    "status TEXT NOT NULL CHECK(status IN ('active','ended')))",
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_order_leases_open_sender '
+    "ON order_leases(sender) WHERE status = 'active'",
+    # Liveness of the process that owns an in-flight receipt attempt.  Rows
+    # are registered on construction (or first need) and removed on close;
+    # a stale heartbeat proves an interrupted attempt has ended.
+    'CREATE TABLE IF NOT EXISTS order_instances ('
+    'instance_id TEXT PRIMARY KEY, heartbeat REAL NOT NULL)',
 )
 
 
@@ -1232,7 +1266,8 @@ class ShardedInbox:
     processes can receive and switch concurrently.
     """
 
-    def __init__(self, directory, shards, *, after_receipt=None):
+    def __init__(self, directory, shards, *, after_receipt=None,
+                 before_receipt=None):
         if not isinstance(shards, dict):
             raise ValueError('shards must be a dict of shard name to Inbox path')
         if not (SHARD_COUNT_MIN <= len(shards) <= SHARD_COUNT_MAX):
@@ -1241,6 +1276,8 @@ class ShardedInbox:
                 f'{SHARD_COUNT_MAX} distinct shards')
         if after_receipt is not None and not callable(after_receipt):
             raise ValueError('after_receipt must be callable or None')
+        if before_receipt is not None and not callable(before_receipt):
+            raise ValueError('before_receipt must be callable or None')
 
         normalized = {}
         ordered = []
@@ -1270,6 +1307,12 @@ class ShardedInbox:
         self._shard_paths = normalized
         self._shard_order = tuple(name for name, _path in ordered)
         self._after_receipt = after_receipt
+        self._before_receipt = before_receipt
+
+        # Liveness identity for receipt attempts started from this process.
+        self._instance_id = 'ins-' + secrets.token_hex(16)
+        self._closed = False
+        self._heartbeat_lock = threading.Lock()
 
         # The catalog is the only database this constructor touches; shard
         # files are opened lazily so reopening never waits on an unavailable
@@ -1282,6 +1325,31 @@ class ShardedInbox:
             conn.execute('BEGIN IMMEDIATE')
             for ddl in _DIR_DDL:
                 conn.execute(ddl)
+
+            # Upgrade older catalogs in place: identities accepted before the
+            # ordered capability keep NULL sequence/instance columns and an
+            # implicit 'located' state, so they never enter an ordered queue.
+            columns = {row[1] for row in conn.execute(
+                'PRAGMA table_info(identity_locations)')}
+            if 'seq' not in columns:
+                conn.execute(
+                    'ALTER TABLE identity_locations ADD COLUMN '
+                    'seq INTEGER')
+            if 'instance_id' not in columns:
+                conn.execute(
+                    'ALTER TABLE identity_locations ADD COLUMN '
+                    'instance_id TEXT')
+            if 'ordered_state' not in columns:
+                conn.execute(
+                    'ALTER TABLE identity_locations ADD COLUMN '
+                    "ordered_state TEXT NOT NULL DEFAULT 'located'")
+            # Register this process and take an initial heartbeat before the
+            # constructor returns, so any attempt it starts is immediately
+            # provably alive.
+            conn.execute(
+                'INSERT INTO order_instances(instance_id, heartbeat) '
+                'VALUES (?, ?)',
+                (self._instance_id, time.time()))
 
             canonical = json.dumps(ordered, separators=(',', ':'))
             stored = conn.execute(
@@ -1329,6 +1397,60 @@ class ShardedInbox:
             raise
         finally:
             conn.close()
+
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, name='sharded-inbox-heartbeat',
+            daemon=True)
+        self._heartbeat_thread.start()
+
+    def _heartbeat_loop(self):
+        # Keep the directory row fresh so concurrent consumers know a receipt
+        # attempt paused in a callback is still owned by a live process.
+        while not self._heartbeat_stop.wait(INSTANCE_HEARTBEAT_SECONDS):
+            with self._heartbeat_lock:
+                if self._closed:
+                    return
+                try:
+                    with self._directory_transaction() as db:
+                        db.execute(
+                            'UPDATE order_instances SET heartbeat = ? '
+                            'WHERE instance_id = ?',
+                            (time.time(), self._instance_id))
+                except sqlite3.Error:
+                    # A missed heartbeat is retried on the next tick; the
+                    # stale threshold only matters to other processes.
+                    continue
+
+    def close(self):
+        """Deregister this process and stop its heartbeat thread.
+
+        Idempotent.  After ``close``, receipt attempts owned by this instance
+        count as ended, allowing an interrupted identity to be reconciled by
+        another process.
+        """
+        with self._heartbeat_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._heartbeat_stop.set()
+        self._heartbeat_thread.join(timeout=2)
+        try:
+            with self._directory_transaction() as db:
+                db.execute(
+                    'DELETE FROM order_instances WHERE instance_id = ?',
+                    (self._instance_id,))
+        except sqlite3.Error:
+            # A hard-exited process leaves a row that the stale-heartbeat
+            # rule still detects; failure here must not mask normal shutdown.
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     @contextmanager
     def _directory_transaction(self):
@@ -1388,9 +1510,20 @@ class ShardedInbox:
 
     def _accept(self, sender, event, body):
         decision = self._directory_claim(sender, event)
-        kind, shard, attempt, is_claim_owner = decision
+        kind = decision[0]
         if kind == 'no-owner':
             return 503
+        if kind == 'quota':
+            # The ordered catalog reached its 100 000 new-identity budget.
+            return 503
+        kind, shard, attempt, is_claim_owner = decision
+
+        if is_claim_owner and self._before_receipt is not None:
+            # The catalog coordination row is already committed but no shard
+            # connection (and therefore no shard write lock) is open yet.  A
+            # process paused or killed here holds no library write lock and
+            # leaves no body behind.
+            self._before_receipt(sender, event, shard)
 
         # Every request for a known identity uses the row's original shard;
         # only a brand-new identity (the 'claimed' branch) used the owner
@@ -1435,6 +1568,10 @@ class ShardedInbox:
         The directory write transaction serialises the global arbitration:
         exactly one request inserts the coordination row for an identity;
         every concurrent or later request observes the existing pinned shard.
+        A brand-new identity also receives the next per-sender ordered
+        sequence position, so the ordered queue follows receipt order across
+        owner switches.  ``kind == 'quota'`` means the 100 000-new-identity
+        catalog budget is exhausted and no row was inserted.
         """
         with self._directory_transaction() as db:
             row = db.execute(
@@ -1447,14 +1584,24 @@ class ShardedInbox:
                 'SELECT shard FROM owners WHERE sender = ?', (sender,)).fetchone()
             if owner is None:
                 return ('no-owner', None, None, False)
+            total = db.execute(
+                'SELECT COUNT(*) FROM identity_locations WHERE seq IS NOT NULL'
+            ).fetchone()[0]
+            if total >= ORDERED_IDENTITIES_MAX:
+                return ('quota', None, None, False)
             shard = owner[0]
             attempt = 'att-' + secrets.token_hex(16)
             now = time.time()
+            next_seq = db.execute(
+                'SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_locations '
+                'WHERE sender = ?', (sender,)).fetchone()[0]
             db.execute(
                 'INSERT INTO identity_locations('
-                'sender, event, shard, phase, attempt, created_at, updated_at) '
-                "VALUES (?, ?, ?, 'claim', ?, ?, ?)",
-                (sender, event, shard, attempt, now, now))
+                'sender, event, shard, phase, attempt, created_at, updated_at, '
+                'seq, instance_id, ordered_state) '
+                "VALUES (?, ?, ?, 'claim', ?, ?, ?, ?, ?, 'queued')",
+                (sender, event, shard, attempt, now, now,
+                 next_seq, self._instance_id))
             return ('claimed', shard, attempt, True)
 
     def _mark_located(self, sender, event, shard):
@@ -1472,3 +1619,213 @@ class ShardedInbox:
                 "WHERE sender = ? AND event = ? AND phase = 'claim' "
                 'AND attempt = ?',
                 (sender, event, attempt))
+
+    # ------------------------------------------------------------------
+    # Ordered cross-shard consumption
+    # ------------------------------------------------------------------
+    def claim_ordered(self, senders, *, now, ttl=30):
+        """Claim the head event of the first ready sender in argument order.
+
+        The ordered queue is independent of every shard's own
+        :meth:`Inbox.claim`/:meth:`Inbox.ack` leases and subscriptions.  Each
+        sender delivers at most one in-flight event: its queue head blocks all
+        later events until it is acknowledged, its lease expires or (for an
+        interrupted receipt) it is provably empty.  Returns
+        ``(token, (sender, event, body))`` or ``None`` when no sender can
+        deliver.  A shard blocked by an exclusive lock makes its sender skip
+        within the two-second budget so healthy senders still deliver.
+        """
+        if type(senders) is not tuple or not (1 <= len(senders) <= MAX_SENDERS):
+            raise ValueError('senders must be a tuple of 1 to 6 sender identifiers')
+        seen = set()
+        for sender in senders:
+            if type(sender) is not str or not sender:
+                raise ValueError('each sender identifier must be a non-empty string')
+            if sender in seen:
+                raise ValueError('senders must be distinct')
+            seen.add(sender)
+        _strict_int(now, 0, NOW_MAX, 'now')
+        _strict_int(ttl, 1, TTL_MAX, 'ttl')
+
+        # Shared wall-clock budget for shard lock waits: an exclusively locked
+        # shard skips its sender within two seconds even when several senders
+        # are blocked, while directory arbitration stays outside this budget.
+        deadline = time.monotonic() + ORDERED_LOCK_BUDGET_SECONDS
+        for sender in senders:
+            result = self._claim_one_ordered(sender, now, ttl, deadline)
+            if result is not None:
+                return result
+        return None
+
+    def _claim_one_ordered(self, sender, now, ttl, deadline):
+        """Resolve and lease one queue head for ``sender``; ``None`` to skip."""
+        while True:
+            with self._directory_transaction() as db:
+                # An unexpired lease means the sender's head is in flight.
+                occupied = db.execute(
+                    "SELECT 1 FROM order_leases WHERE sender = ? "
+                    "AND status = 'active' AND ? < issued_at + ttl LIMIT 1",
+                    (sender, now)).fetchone()
+                if occupied is not None:
+                    return None
+                head = db.execute(
+                    'SELECT event, shard, phase, attempt, instance_id '
+                    'FROM identity_locations '
+                    'WHERE sender = ? AND seq IS NOT NULL '
+                    "AND ordered_state = 'queued' ORDER BY seq ASC LIMIT 1",
+                    (sender,)).fetchone()
+                if head is None:
+                    return None
+                event, shard, phase, attempt, instance_id = head
+                # Liveness only decides what an *empty* original shard means.
+                attempt_ended = phase != 'claim' or not self._attempt_alive(
+                    db, instance_id)
+
+            # Read the pinned original shard directly.  A body that committed
+            # before an interruption is deliverable even while the receipt
+            # attempt's location finalisation is still unfinished; a locked
+            # shard skips this sender so healthy siblings can proceed.
+            try:
+                body = self._read_shard_event(shard, sender, event, deadline)
+            except sqlite3.Error:
+                return None
+
+            if body is None:
+                if phase == 'claim' and attempt_ended:
+                    # The attempt has ended and the readable original shard
+                    # holds no body: the uncommitted receipt is skipped and
+                    # its retry is arbitrated through the current owner.
+                    if self._vacate_claim(sender, event, attempt):
+                        continue
+                # An alive attempt may still commit its body, and a 'located'
+                # row without a body would break the pin: hold the sender.
+                return None
+            break
+
+        if phase == 'claim':
+            # The body did commit before the interruption; reconcile the
+            # coordination row without touching the shard again.
+            self._mark_located(sender, event, shard)
+
+        with self._directory_transaction() as db:
+            # Sweep an expired lease so the unique active-per-sender index
+            # does not reject the replacement, then re-check the live state.
+            db.execute(
+                "UPDATE order_leases SET status = 'ended' "
+                "WHERE sender = ? AND status = 'active' "
+                'AND ? >= issued_at + ttl', (sender, now))
+            occupied = db.execute(
+                "SELECT 1 FROM order_leases WHERE sender = ? "
+                "AND status = 'active' LIMIT 1", (sender,)).fetchone()
+            if occupied is not None:
+                return None
+            current = db.execute(
+                'SELECT event FROM identity_locations '
+                'WHERE sender = ? AND seq IS NOT NULL '
+                "AND ordered_state = 'queued' ORDER BY seq ASC LIMIT 1",
+                (sender,)).fetchone()
+            if current is None or current[0] != event:
+                # Another process acknowledged or vacated this head first.
+                return None
+            token = _ORDERED_TOKEN_PREFIX + secrets.token_hex(16)
+            try:
+                db.execute(
+                    'INSERT INTO order_leases('
+                    'token, sender, event, shard, issued_at, ttl, status) '
+                    "VALUES (?, ?, ?, ?, ?, ?, 'active')",
+                    (token, sender, event, shard, now, ttl))
+            except sqlite3.IntegrityError:
+                # Lost the race for the single active lease (or a token
+                # collision); the directory rollback leaves no state behind.
+                return None
+        return token, (sender, event, body)
+
+    def ack_ordered(self, token, *, now):
+        """Acknowledge an ordered lease using only the directory catalog.
+
+        Returns ``'committed'`` for a known, still-active and unexpired lease;
+        unknown, ended or expired tokens return ``'stale'`` and change
+        nothing.  No original shard is opened.  Invalid arguments raise
+        ``ValueError``.
+        """
+        if type(token) is not str:
+            raise ValueError('token must be a string')
+        _strict_int(now, 0, NOW_MAX, 'now')
+
+        with self._directory_transaction() as db:
+            row = db.execute(
+                'SELECT status, issued_at, ttl, sender, event '
+                'FROM order_leases WHERE token = ?', (token,)).fetchone()
+            if row is None:
+                return 'stale'
+            status, issued_at, ttl, sender, event = row
+            if status == 'ended' or now >= issued_at + ttl:
+                return 'stale'
+            db.execute(
+                "UPDATE order_leases SET status = 'ended' WHERE token = ?",
+                (token,))
+            db.execute(
+                "UPDATE identity_locations SET ordered_state = 'done' "
+                'WHERE sender = ? AND event = ?', (sender, event))
+            return 'committed'
+
+    def _attempt_alive(self, db, instance_id):
+        """Whether an in-flight receipt attempt's owning process looks alive.
+
+        A missing instance row (deregistered on close, never registered by a
+        legacy writer, or unknown after restart) or a stale heartbeat proves
+        the attempt has ended.
+        """
+        if not instance_id:
+            return False
+        row = db.execute(
+            'SELECT heartbeat FROM order_instances WHERE instance_id = ?',
+            (instance_id,)).fetchone()
+        if row is None:
+            return False
+        return row[0] >= time.time() - INSTANCE_STALE_SECONDS
+
+    def _read_shard_event(self, shard, sender, event, deadline):
+        """Read one immutable body from a shard with a deadline-bounded wait.
+
+        Returns the body bytes, ``None`` when the shard is readable but the
+        event is absent, or raises ``sqlite3.Error`` when an exclusive lock
+        blocks the read within the remaining budget.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise sqlite3.OperationalError('ordered shard budget exhausted')
+        timeout = min(SHARD_BUSY_MS / 1000.0, remaining)
+        path = self._shard_paths[shard]
+        conn = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+        try:
+            conn.execute(f'PRAGMA busy_timeout={int(timeout * 1000)}')
+            row = conn.execute(
+                'SELECT body FROM events WHERE sender = ? AND event = ?',
+                (sender, event)).fetchone()
+        finally:
+            conn.close()
+        return None if row is None else bytes(row[0])
+
+    def _vacate_claim(self, sender, event, attempt):
+        """Delete a proven-empty interrupted identity.
+
+        The liveness proof is re-checked inside this same transaction so that
+        "the attempt has ended" and "skip its identity" stay atomic: a process
+        whose heartbeat is fresh again cannot have its row removed underneath
+        a still-running receipt.  Returns whether a row was deleted.
+        """
+        with self._directory_transaction() as db:
+            row = db.execute(
+                'SELECT instance_id FROM identity_locations '
+                "WHERE sender = ? AND event = ? AND phase = 'claim' "
+                'AND attempt = ? AND seq IS NOT NULL',
+                (sender, event, attempt)).fetchone()
+            if row is None or self._attempt_alive(db, row[0]):
+                return False
+            cursor = db.execute(
+                'DELETE FROM identity_locations '
+                "WHERE sender = ? AND event = ? AND phase = 'claim' "
+                'AND attempt = ? AND seq IS NOT NULL',
+                (sender, event, attempt))
+            return cursor.rowcount > 0

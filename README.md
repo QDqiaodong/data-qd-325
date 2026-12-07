@@ -113,8 +113,8 @@ never alters existing subscription deliveries or progress.
 
 ## Sharded inbox routing and online migration
 
-`ingress.ShardedInbox(directory, shards, *, after_receipt=None)` fronts several
-independent SQLite inboxes with one routing catalog. `directory` is the path of
+`ingress.ShardedInbox(directory, shards, *, after_receipt=None, before_receipt=None)`
+fronts several independent SQLite inboxes with one routing catalog. `directory` is the path of
 the persistent catalog database; `shards` maps 2–16 distinct shard names
 (the event-identifier rule) to the mutually distinct paths of already
 initialized `Inbox` databases (capacity and subscriptions are preset on those
@@ -165,4 +165,58 @@ returns 200/409 from the stored body. A kill before the shard commit leaves no
 event, and the next request completes the identity through the pinned shard;
 neither window can produce a second copy.
 
+The optional `before_receipt(sender, event, shard)` callback runs for a
+brand-new identity after the catalog coordination row has committed and the
+original shard has been selected, but before any shard connection is opened and
+therefore before the body is written. Pausing (or being killed) inside it holds
+no library write lock — both the catalog and every shard stay writable from
+other processes — and leaves no body behind. The existing `after_receipt`
+boundary is unchanged.
+
+## Ordered cross-shard consumption
+
+`claim_ordered(senders, *, now, ttl=30)` gives one sequential consumer a
+durable per-sender queue that spans owner switches. It is independent of every
+shard's own `Inbox.claim`/`ack` leases and subscriber deliveries: ordering
+state lives entirely in the catalog, which never stores a body, and neither
+workflow mutates the other. The argument and clock ranges mirror
+`Inbox.claim` (`senders` is a tuple of 1–6 distinct non-empty strings;
+`now` in `0..2**63-301`, `ttl` in `1..300`; invalid arguments raise
+`ValueError`). The call walks the senders in argument order, leases the head
+event of the first ready sender and returns
+`(token, (sender, event, body))`, or `None` when no sender can deliver. Each
+sender has at most one event in flight, enforced by a partial unique index;
+tokens are random, valid across processes and never reused.
+`ack_ordered(token, *, now)` ends the lease and marks the identity delivered
+using only the catalog — the original shard is never opened — and returns
+`committed`. Unknown, ended or expired tokens return `stale`; an expired lease
+lets the same head be reclaimed with a new token.
+
+Only identities first received after the upgrade carry ordered progress. An
+older catalog reopens directly: its existing rows keep a null sequence
+position, never enter an ordered queue and never block later events. At most
+100 000 such new identities are tracked per directory; once the budget is
+exhausted new receipts answer 503 until progress frees no space (the limit is
+on catalog identities, not bodies).
+
+Ordering follows receipt order across migrations. When a sender changes owner,
+receipts already pinned to the old shard are delivered before any receipt of
+the new stage, even if the sender later moves back to the same shard. Between
+two switches, non-overlapping identities keep their receipt order; the head of
+a stage always blocks later stages until it is acknowledged, proven empty or
+its lease expires. An interrupted receipt whose body did commit is located
+from its original shard and still enters the queue. An interrupted receipt is
+skipped only when two conditions both hold: its owning process is proven
+ended (a deregistered instance or a heartbeat older than the one-second
+liveness threshold), and the readable original shard holds no body; the
+identity's retry is then arbitrated through the current owner. An exclusively
+locked shard makes its sender skip within a shared two-second lock-wait budget
+so healthy senders keep delivering, while already acknowledged items and
+proven-empty receipts never block later events. The HTTP receipt semantics —
+signature verification plus 200, 409, 201 and 503 — are unchanged throughout.
+
+The catalog tables used for ordering are created with
+`CREATE TABLE IF NOT EXISTS` (and the identity table gains nullable sequence
+and instance columns plus a delivery-state column in place), so an existing
+catalog upgrades on reopen without touching shard files.
 
