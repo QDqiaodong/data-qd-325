@@ -111,3 +111,58 @@ with `CREATE TABLE IF NOT EXISTS`, so existing databases open directly.
 Disaster-recovery restore never backfills deliveries for archived events and
 never alters existing subscription deliveries or progress.
 
+## Sharded inbox routing and online migration
+
+`ingress.ShardedInbox(directory, shards, *, after_receipt=None)` fronts several
+independent SQLite inboxes with one routing catalog. `directory` is the path of
+the persistent catalog database; `shards` maps 2–16 distinct shard names
+(the event-identifier rule) to the mutually distinct paths of already
+initialized `Inbox` databases (capacity and subscriptions are preset on those
+`Inbox` handles before construction). The catalog records the name→path
+mapping, the per-sender current owner and a `(sender, event)`→original-shard
+location index with a small coordination state; it never stores body bytes.
+Reopening with the same mapping works (and never opens the shard files, so an
+unavailable shard does not block reopen or switching); a different mapping
+raises `ValueError`, as do illegal names or unknown shards. A `ShardedInbox`
+implements `accept(sender, event, body)` with the same 201/200/409/503 contract
+and can be passed directly to `handler`; each shard stays independently usable
+through the original `Inbox` for `claim`/`ack`, subscriptions, delivery batches
+and archive export.
+
+`set_owner(sender, shard)` atomically and durably moves a sender's current
+receiving shard. The switch only affects identities first seen after its
+commit: every existing `(sender, event)` is always located at its original
+receiving shard and arbitrated against that shard's real body, regardless of
+the current owner, capacity or route table — same body returns 200, a
+different body 409, and an unreadable original shard returns 503 without
+re-receiving the event elsewhere. A brand-new identity uses only the sender's
+current owner shard, where the capacity check, subscriber fanout and event
+insert commit together; no owner, a locked/unavailable selected shard or a
+full budget returns 503 and no other shard is consulted. A capacity or
+availability rejection leaves no persistent identity, so the request can be
+retried after capacity recovers or the owner moves.
+
+Global uniqueness is arbitrated by the catalog's primary key on
+`(sender, event)`: exactly one process inserts the coordination row for an
+identity and pins the shard resolved at that commit; concurrent or later
+requests observe the pin and settle through the pinned shard's own
+duplicate arbitration. Normal byte-identical concurrent receipts therefore
+return 201 and 200 and persist one event (and one fanout assignment per
+matching subscription), across threads and independent processes. Shard
+access uses a one-second busy timeout: a database blocked by an exclusive lock
+fails with 503 within two seconds, while a healthy sibling shard answers
+without waiting on the locked one.
+
+Receipts are crash-safe across the two databases. The catalog claim commits
+first; the event and its fanout then commit in the shard; the optional
+`after_receipt(sender, event, shard)` callback runs immediately after that
+shard commit and before the catalog location is finalised or 201 is returned
+(it is not called for retries or rejections). Exiting the process inside the
+callback leaves a durable, unique event in the original shard and a
+`claim` coordination row; any later process (even after an owner switch)
+reconciles the row by reading the original shard, finalises the location and
+returns 200/409 from the stored body. A kill before the shard commit leaves no
+event, and the next request completes the identity through the pinned shard;
+neither window can produce a second copy.
+
+

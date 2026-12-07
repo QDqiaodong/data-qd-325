@@ -5,6 +5,12 @@ tracks a byte budget over *pending* events, supports bounded prefix claims
 with durable leases and atomic prefix acknowledgement, and can export/merge
 JSON Lines disaster-recovery archives while both sides keep accepting events.
 All operations are safe for concurrent processes sharing one SQLite database.
+
+``ShardedInbox`` routes one HTTP entry across several independent ``Inbox``
+shards through a persistent catalog: senders have a current owner shard,
+every ``(sender, event)`` identity is pinned to its original receiving shard,
+and the catalog coordinates cross-process deduplication and crash recovery
+without storing event bodies.
 """
 import base64
 import hashlib
@@ -49,6 +55,16 @@ MAX_DELIVERY_ROWS = 32
 # compressed and sealed.  The active tail stays small so appends are cheap
 # read-modify-write updates while sealed streams remain highly compressible.
 DELIVERY_CHUNK_CAP = 128
+
+# Sharded ingress limits and lock budgets.  Shard accesses use a short busy
+# timeout so a database held by an exclusive lock surfaces as 503 within the
+# two-second contract instead of stalling a healthy sibling shard.
+SHARD_COUNT_MIN = 2
+SHARD_COUNT_MAX = 16
+SHARD_BUSY_MS = 1000
+DIRECTORY_BUSY_MS = 2000
+
+_MAPPING_META_KEY = 'shard-mapping-v1'
 
 _CREATE_EVENTS = (
     'CREATE TABLE IF NOT EXISTS events ('
@@ -193,6 +209,68 @@ def _charge(body):
     return max(1, len(body))
 
 
+def _accept_event_in_tx(db, sender, event, body, capacity):
+    """Arbitrate one verified identity inside an open ``BEGIN IMMEDIATE`` txn.
+
+    This is the single acceptance core shared by ``Inbox.accept`` and
+    ``ShardedInbox``: duplicate identities are arbitrated against the real
+    stored body before any capacity check; a brand-new identity is inserted
+    together with its subscriber fanout in this one transaction.  Returns the
+    HTTP-style status (201/200/409/503).  The caller owns the commit.
+    """
+    charge = _charge(body)
+    existing = db.execute(
+        'SELECT body FROM events WHERE sender=? AND event=?', (sender, event)
+    ).fetchone()
+    if existing is not None:
+        return 200 if existing[0] == body else 409
+    if capacity is not None:
+        used = db.execute(
+            "SELECT COALESCE(SUM(max(1, length(body))), 0) "
+            "FROM events WHERE state='pending'"
+        ).fetchone()[0]
+        if used + charge > capacity:
+            return 503
+    cur = db.execute(
+        'INSERT INTO events(sender, event, body, state) '
+        "VALUES (?, ?, ?, 'pending')",
+        (sender, event, body))
+    # Fanout shares this exact transaction/commit point: the active route
+    # table read here decides every recipient.
+    _fanout_event(db, sender, event, cur.lastrowid)
+    return 201
+
+
+def _shard_accept(path, sender, event, body):
+    """Run :func:`_accept_event_in_tx` against one shard file.
+
+    Uses a short busy timeout so an exclusively locked shard raises
+    ``sqlite3.OperationalError`` after about one second; the shard schema is
+    expected to exist because shards are initialized ``Inbox`` databases.
+    """
+    conn = sqlite3.connect(path, timeout=SHARD_BUSY_MS / 1000.0,
+                           isolation_level=None)
+    try:
+        conn.execute(f'PRAGMA busy_timeout={SHARD_BUSY_MS}')
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            capacity_row = conn.execute(
+                "SELECT value FROM meta WHERE key='capacity'").fetchone()
+            capacity = capacity_row[0] if capacity_row is not None else None
+            status = _accept_event_in_tx(
+                conn, sender, event, body, capacity)
+            conn.execute('COMMIT')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        return status
+    finally:
+        conn.close()
+
+
 def _solve_prefixes(per_sender, budget):
     """Choose one prefix length per sender.
 
@@ -329,36 +407,9 @@ class Inbox:
         arbitrated before the capacity check, so retries keep their semantics
         even after acknowledgement or when the inbox is full.
         """
-        charge = _charge(body)
         with self._transaction() as db:
-            existing = db.execute(
-                'SELECT body FROM events WHERE sender=? AND event=?', (sender, event)
-            ).fetchone()
-            if existing is not None:
-                result = 200 if existing[0] == body else 409
-            elif self._capacity is not None:
-                used = db.execute(
-                    "SELECT COALESCE(SUM(max(1, length(body))), 0) "
-                    "FROM events WHERE state='pending'"
-                ).fetchone()[0]
-                if used + charge > self._capacity:
-                    result = 503
-                else:
-                    cur = db.execute(
-                        'INSERT INTO events(sender, event, body, state) '
-                        "VALUES (?, ?, ?, 'pending')",
-                        (sender, event, body))
-                    # Fanout shares this exact transaction/commit point: the
-                    # active route table read here decides every recipient.
-                    self._fanout_event(db, sender, event, cur.lastrowid)
-                    result = 201
-            else:
-                cur = db.execute(
-                    'INSERT INTO events(sender, event, body, state) '
-                    "VALUES (?, ?, ?, 'pending')",
-                    (sender, event, body))
-                self._fanout_event(db, sender, event, cur.lastrowid)
-                result = 201
+            result = _accept_event_in_tx(
+                db, sender, event, body, self._capacity)
         return result
 
     def events(self):
@@ -671,55 +722,10 @@ class Inbox:
             return 'committed'
 
     def _fanout_event(self, db, sender, event, rowid):
-        """Assign one newly inserted event to all routes active in ``db``.
-
-        The caller's transaction owns the event insert; reading ``routes``
-        here and inserting the assignments in the same transaction gives the
-        single commit point required by the contract.  Each active
-        subscriber appears once, so overlapping selectors never duplicate a
-        delivery.
-        """
-        route_rows = db.execute(
-            'SELECT r.selectors, p.id '
-            'FROM routes AS r JOIN route_pairs AS p '
-            'ON p.subscriber = r.subscriber AND p.generation = r.generation'
-        ).fetchall()
-        for encoded_selectors, pair_id in route_rows:
-            try:
-                rules = json.loads(encoded_selectors)
-            except (ValueError, TypeError):
-                raise ValueError('stored route selectors are invalid') from None
-            for rule_sender, prefix in rules:
-                if rule_sender == sender and event.startswith(prefix):
-                    self._append_delivery(db, pair_id, rowid)
-                    break
+        return _fanout_event(db, sender, event, rowid)
 
     def _append_delivery(self, db, pair_id, rowid):
-        """Append one event rowid to a pair's compact assignment stream."""
-        row = db.execute(
-            'SELECT chunk_no, cnt, data, last_rowid FROM dl_tail '
-            'WHERE pair_id = ?', (pair_id,)).fetchone()
-        if row is None:
-            # Defensive path; replace_routes normally provisions the tail.
-            db.execute(
-                'INSERT INTO dl_tail(pair_id, chunk_no, cnt, last_rowid, data) '
-                'VALUES (?, 0, 0, 0, ?)', (pair_id, b''))
-            chunk_no, cnt, data, last_rowid = 0, 0, b'', 0
-        else:
-            chunk_no, cnt, data, last_rowid = row
-        data = bytes(data) + _leb_encode(rowid - last_rowid)
-        cnt += 1
-        if cnt >= DELIVERY_CHUNK_CAP:
-            db.execute(
-                'INSERT INTO dl_chunks(pair_id, chunk_no, data) VALUES (?, ?, ?)',
-                (pair_id, chunk_no, zlib.compress(data, 6)))
-            db.execute(
-                'UPDATE dl_tail SET chunk_no = ?, cnt = 0, last_rowid = 0, data = ? '
-                'WHERE pair_id = ?', (chunk_no + 1, b'', pair_id))
-        else:
-            db.execute(
-                'UPDATE dl_tail SET cnt = ?, last_rowid = ?, data = ? '
-                'WHERE pair_id = ?', (cnt, rowid, data, pair_id))
+        return _append_delivery(db, pair_id, rowid)
 
     def _delivery_sequence(self, db, pair_id):
         """Decode a pair's assignment stream into event rowids in order."""
@@ -907,6 +913,60 @@ class Inbox:
                             "UPDATE events SET state = 'committed' "
                             'WHERE sender = ? AND event = ?', (sender, event))
             return 'restored'
+
+
+def _fanout_event(db, sender, event, rowid):
+    """Assign one newly inserted event to all routes active in ``db``.
+
+    The caller's transaction owns the event insert; reading ``routes`` here
+    and inserting the assignments in the same transaction gives the single
+    commit point required by the contract.  Each active subscriber appears
+    once, so overlapping selectors never duplicate a delivery.  Shared by
+    ``Inbox`` and ``ShardedInbox`` so a shard's fanout semantics are exactly
+    the standalone inbox behaviour.
+    """
+    route_rows = db.execute(
+        'SELECT r.selectors, p.id '
+        'FROM routes AS r JOIN route_pairs AS p '
+        'ON p.subscriber = r.subscriber AND p.generation = r.generation'
+    ).fetchall()
+    for encoded_selectors, pair_id in route_rows:
+        try:
+            rules = json.loads(encoded_selectors)
+        except (ValueError, TypeError):
+            raise ValueError('stored route selectors are invalid') from None
+        for rule_sender, prefix in rules:
+            if rule_sender == sender and event.startswith(prefix):
+                _append_delivery(db, pair_id, rowid)
+                break
+
+
+def _append_delivery(db, pair_id, rowid):
+    """Append one event rowid to a pair's compact assignment stream."""
+    row = db.execute(
+        'SELECT chunk_no, cnt, data, last_rowid FROM dl_tail '
+        'WHERE pair_id = ?', (pair_id,)).fetchone()
+    if row is None:
+        # Defensive path; replace_routes normally provisions the tail.
+        db.execute(
+            'INSERT INTO dl_tail(pair_id, chunk_no, cnt, last_rowid, data) '
+            'VALUES (?, 0, 0, 0, ?)', (pair_id, b''))
+        chunk_no, cnt, data, last_rowid = 0, 0, b'', 0
+    else:
+        chunk_no, cnt, data, last_rowid = row
+    data = bytes(data) + _leb_encode(rowid - last_rowid)
+    cnt += 1
+    if cnt >= DELIVERY_CHUNK_CAP:
+        db.execute(
+            'INSERT INTO dl_chunks(pair_id, chunk_no, data) VALUES (?, ?, ?)',
+            (pair_id, chunk_no, zlib.compress(data, 6)))
+        db.execute(
+            'UPDATE dl_tail SET chunk_no = ?, cnt = 0, last_rowid = 0, data = ? '
+            'WHERE pair_id = ?', (chunk_no + 1, b'', pair_id))
+    else:
+        db.execute(
+            'UPDATE dl_tail SET cnt = ?, last_rowid = ?, data = ? '
+            'WHERE pair_id = ?', (cnt, rowid, data, pair_id))
 
 
 def _iter_lines(stream, limit):
@@ -1126,3 +1186,289 @@ def handler(inbox, senders, *, clock=time.time, tolerance=60):
             pass
 
     return Ingress
+
+
+# --- Sharded routing -------------------------------------------------------
+
+_DIR_DDL = (
+    'CREATE TABLE IF NOT EXISTS shard_map ('
+    'name TEXT PRIMARY KEY, path TEXT NOT NULL, pos INTEGER NOT NULL UNIQUE)',
+    'CREATE TABLE IF NOT EXISTS shard_meta ('
+    'key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS owners ('
+    'sender TEXT PRIMARY KEY, shard TEXT NOT NULL, updated_at REAL NOT NULL)',
+    # One row per global (sender, event) identity.  The row is the cross-shard
+    # arbitration point: its ``shard`` is the identity's original receiving
+    # shard and every later request for the identity is routed there, never
+    # to the sender's current owner.  ``phase='claim'`` means the directory
+    # coordination row is committed while the shard receipt may still be in
+    # flight (or the process may have died in the callback window);
+    # ``phase='located'`` is set only after the shard transaction committed.
+    # No body bytes are ever stored here.
+    'CREATE TABLE IF NOT EXISTS identity_locations ('
+    'sender TEXT NOT NULL, event TEXT NOT NULL, shard TEXT NOT NULL, '
+    "phase TEXT NOT NULL CHECK(phase IN ('claim','located')), "
+    'attempt TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, '
+    'PRIMARY KEY(sender, event))',
+    'CREATE INDEX IF NOT EXISTS idx_identity_locations_shard '
+    'ON identity_locations(shard)',
+)
+
+
+class ShardedInbox:
+    """Route verified webhook events across several independent ``Inbox`` shards.
+
+    ``directory`` is the path of the persistent routing catalog database;
+    ``shards`` maps 2..16 valid shard names (event-identifier rule) to the
+    distinct paths of already-initialized :class:`Inbox` databases.  The
+    catalog stores the sender→owner table and the ``(sender, event)``→shard
+    location index plus coordination state; it never stores event bodies.
+
+    The object exposes the same ``accept(sender, event, body)`` status
+    contract as :class:`Inbox`, so it can be passed directly to
+    :func:`handler`.  Shard databases keep being used directly through
+    :class:`Inbox` for claim/ack, subscriptions and archives.  Every operation
+    opens its own short-lived SQLite connections, so several independent
+    processes can receive and switch concurrently.
+    """
+
+    def __init__(self, directory, shards, *, after_receipt=None):
+        if not isinstance(shards, dict):
+            raise ValueError('shards must be a dict of shard name to Inbox path')
+        if not (SHARD_COUNT_MIN <= len(shards) <= SHARD_COUNT_MAX):
+            raise ValueError(
+                f'shards must contain between {SHARD_COUNT_MIN} and '
+                f'{SHARD_COUNT_MAX} distinct shards')
+        if after_receipt is not None and not callable(after_receipt):
+            raise ValueError('after_receipt must be callable or None')
+
+        normalized = {}
+        ordered = []
+        seen_paths = set()
+        for name, path in shards.items():
+            _check_identifier(name, 'shard name')
+            if isinstance(path, bytes) or not isinstance(path, (str, os.PathLike)):
+                raise ValueError('shard path must be a string or path-like')
+            path_text = os.fspath(path)
+            if not path_text:
+                raise ValueError('shard path must not be empty')
+            absolute = os.path.abspath(path_text)
+            if absolute in seen_paths:
+                raise ValueError('shard library paths must be mutually distinct')
+            seen_paths.add(absolute)
+            normalized[name] = absolute
+            ordered.append((name, absolute))
+
+        if isinstance(directory, bytes) or not isinstance(
+                directory, (str, os.PathLike)):
+            raise ValueError('directory must be a database path string')
+        self.directory = os.path.abspath(os.fspath(directory))
+        parent = os.path.dirname(self.directory)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        self._shard_paths = normalized
+        self._shard_order = tuple(name for name, _path in ordered)
+        self._after_receipt = after_receipt
+
+        # The catalog is the only database this constructor touches; shard
+        # files are opened lazily so reopening never waits on an unavailable
+        # (e.g. exclusively locked) old shard.
+        conn = sqlite3.connect(self.directory,
+                               timeout=DIRECTORY_BUSY_MS / 1000.0,
+                               isolation_level=None)
+        try:
+            conn.execute(f'PRAGMA busy_timeout={DIRECTORY_BUSY_MS}')
+            conn.execute('BEGIN IMMEDIATE')
+            for ddl in _DIR_DDL:
+                conn.execute(ddl)
+
+            canonical = json.dumps(ordered, separators=(',', ':'))
+            stored = conn.execute(
+                'SELECT value FROM shard_meta WHERE key = ?',
+                (_MAPPING_META_KEY,)).fetchone()
+            if stored is None:
+                conn.execute(
+                    'INSERT INTO shard_meta(key, value) VALUES (?, ?)',
+                    (_MAPPING_META_KEY, canonical))
+                for pos, (name, path) in enumerate(ordered):
+                    conn.execute(
+                        'INSERT INTO shard_map(name, path, pos) VALUES (?, ?, ?)',
+                        (name, path, pos))
+            else:
+                try:
+                    stored_pairs = json.loads(stored[0])
+                except (ValueError, TypeError):
+                    raise ValueError(
+                        'the stored shard mapping is corrupt') from None
+                stored_map = {}
+                if not isinstance(stored_pairs, list):
+                    raise ValueError('the stored shard mapping is invalid')
+                for item in stored_pairs:
+                    if (not isinstance(item, list) or len(item) != 2
+                            or not all(isinstance(part, str) for part in item)):
+                        raise ValueError('the stored shard mapping is invalid')
+                    stored_map[item[0]] = item[1]
+                # A mapping is the name→path correspondence; dict equality
+                # ignores insertion order while still detecting any change.
+                if stored_map != normalized:
+                    raise ValueError(
+                        'the shard mapping differs from the mapping stored in '
+                        'the directory database')
+                table_rows = dict(conn.execute(
+                    'SELECT name, path FROM shard_map').fetchall())
+                if table_rows != normalized:
+                    raise ValueError(
+                        'the shard map table does not match the stored mapping')
+            conn.execute('COMMIT')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _directory_transaction(self):
+        conn = sqlite3.connect(self.directory,
+                               timeout=DIRECTORY_BUSY_MS / 1000.0,
+                               isolation_level=None)
+        try:
+            conn.execute(f'PRAGMA busy_timeout={DIRECTORY_BUSY_MS}')
+            conn.execute('BEGIN IMMEDIATE')
+            yield conn
+            conn.execute('COMMIT')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def set_owner(self, sender, shard):
+        """Atomically and durably set the current receiving shard for a sender.
+
+        Both names must follow the event-identifier rule and ``shard`` must
+        be one of the configured shard names; failures raise ``ValueError``
+        without changing the table.  Existing identities stay pinned to their
+        original shard; only identities first seen after the commit use the
+        new owner.
+        """
+        _check_identifier(sender, 'sender')
+        _check_identifier(shard, 'shard name')
+        if shard not in self._shard_paths:
+            raise ValueError(f'unknown shard: {shard!r}')
+        now = time.time()
+        with self._directory_transaction() as db:
+            # owners has only the sender primary key; REPLACE is an atomic
+            # upsert and needs no modern SQLite UPSERT support.
+            db.execute(
+                'INSERT OR REPLACE INTO owners(sender, shard, updated_at) '
+                'VALUES (?, ?, ?)',
+                (sender, shard, now))
+
+    def accept(self, sender, event, body):
+        """Accept a verified event through the sharded routing layer.
+
+        Returns the same HTTP-style status as :meth:`Inbox.accept`: 201 for a
+        new identity, 200 for a byte-identical retry of the original body,
+        409 for a conflicting body and 503 when no owner is configured, the
+        selected shard is unavailable/locked or full.  Operational failures
+        while touching SQLite are always reported as 503 rather than raised
+        so the HTTP handler can answer.
+        """
+        try:
+            return self._accept(sender, event, body)
+        except sqlite3.Error:
+            return 503
+
+    def _accept(self, sender, event, body):
+        decision = self._directory_claim(sender, event)
+        kind, shard, attempt, is_claim_owner = decision
+        if kind == 'no-owner':
+            return 503
+
+        # Every request for a known identity uses the row's original shard;
+        # only a brand-new identity (the 'claimed' branch) used the owner
+        # resolved at claim time.
+        path = self._shard_paths[shard]
+        try:
+            status = _shard_accept(path, sender, event, body)
+        except sqlite3.Error:
+            # The claiming attempt itself failed to reach its shard.  Release
+            # its coordination row so a later retry (possibly after an owner
+            # switch) can claim fresh; requests that merely observed an
+            # existing claim must never delete another attempt's row.
+            if is_claim_owner:
+                self._release_claim(sender, event, attempt)
+            return 503
+
+        if status == 201:
+            # The new event and all of its fanout are durably committed in
+            # the shard.  The test hook runs exactly here, before the
+            # directory location is finalised and before 201 is returned.
+            # A process exit inside the hook leaves a 'claim' row plus a
+            # durable shard event; a later request reconciles both.
+            if self._after_receipt is not None:
+                self._after_receipt(sender, event, shard)
+            self._mark_located(sender, event, shard)
+        elif status in (200, 409):
+            # The real body was read from the pinned original shard: this is
+            # a retry, a concurrent duplicate or crash recovery.  Make sure
+            # the coordination row reflects the settled location.
+            self._mark_located(sender, event, shard)
+        else:
+            # 503 is a capacity rejection with no persisted event.  The
+            # claimer releases its row so the identity can be retried after
+            # capacity recovers or the owner is moved to another shard.
+            if is_claim_owner:
+                self._release_claim(sender, event, attempt)
+        return status
+
+    def _directory_claim(self, sender, event):
+        """Return ``(kind, shard, attempt, is_claim_owner)``.
+
+        The directory write transaction serialises the global arbitration:
+        exactly one request inserts the coordination row for an identity;
+        every concurrent or later request observes the existing pinned shard.
+        """
+        with self._directory_transaction() as db:
+            row = db.execute(
+                'SELECT shard, attempt, phase FROM identity_locations '
+                'WHERE sender = ? AND event = ?',
+                (sender, event)).fetchone()
+            if row is not None:
+                return ('existing', row[0], row[1], False)
+            owner = db.execute(
+                'SELECT shard FROM owners WHERE sender = ?', (sender,)).fetchone()
+            if owner is None:
+                return ('no-owner', None, None, False)
+            shard = owner[0]
+            attempt = 'att-' + secrets.token_hex(16)
+            now = time.time()
+            db.execute(
+                'INSERT INTO identity_locations('
+                'sender, event, shard, phase, attempt, created_at, updated_at) '
+                "VALUES (?, ?, ?, 'claim', ?, ?, ?)",
+                (sender, event, shard, attempt, now, now))
+            return ('claimed', shard, attempt, True)
+
+    def _mark_located(self, sender, event, shard):
+        with self._directory_transaction() as db:
+            db.execute(
+                "UPDATE identity_locations SET phase = 'located', shard = ?, "
+                'updated_at = ? WHERE sender = ? AND event = ? '
+                "AND phase = 'claim'",
+                (shard, time.time(), sender, event))
+
+    def _release_claim(self, sender, event, attempt):
+        with self._directory_transaction() as db:
+            db.execute(
+                'DELETE FROM identity_locations '
+                "WHERE sender = ? AND event = ? AND phase = 'claim' "
+                'AND attempt = ?',
+                (sender, event, attempt))
